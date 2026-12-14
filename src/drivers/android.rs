@@ -69,7 +69,9 @@ pub fn emulator_launch_args(avd: &str, headless: bool) -> Vec<String> {
     let mut args: Vec<String> =
         ["-avd", avd, "-no-boot-anim", "-no-audio", "-no-snapshot-save"].iter().map(|s| s.to_string()).collect();
     if headless {
-        args.extend(["-no-window", "-gpu", "swiftshader_indirect"].map(String::from));
+        // On Apple Silicon macOS, `-gpu host` boots far faster (~14s) than software SwiftShader even with `-no-window`.
+        let gpu = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "host" } else { "swiftshader_indirect" };
+        args.extend(["-no-window", "-gpu", gpu].map(String::from));
     } else {
         args.extend(["-gpu", "host"].map(String::from));
     }
@@ -675,6 +677,8 @@ emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm6
 
     #[test]
     fn emulator_args() {
+        let expected_headless_gpu =
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "host" } else { "swiftshader_indirect" };
         assert_eq!(
             emulator_launch_args("Pixel_9", true),
             [
@@ -685,7 +689,7 @@ emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm6
                 "-no-snapshot-save",
                 "-no-window",
                 "-gpu",
-                "swiftshader_indirect"
+                expected_headless_gpu
             ]
         );
         assert_eq!(
