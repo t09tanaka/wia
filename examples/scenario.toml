@@ -1,0 +1,38 @@
+# Run with: wia scenario examples/scenario.toml
+name = "login-screen"
+description = "Open the login screen everywhere, compare, tap, and check for errors"
+
+[[steps]]
+step = "act"
+action = { type = "navigate", url_or_path = "/login" }
+
+[[steps]]
+step = "expect_text"
+text = "Sign in"
+
+[[steps]]
+step = "diff_structure"
+left = "web"
+right = "android"
+min_similarity = 0.8
+
+[[steps]]
+step = "act"
+action = { type = "tap_target", selector_or_text = "Sign in" }
+
+[[steps]]
+step = "act"
+action = { type = "wait_ms", ms = 500 }
+
+[[steps]]
+step = "capture"
+name = "after-sign-in"
+
+[[steps]]
+step = "diff_pixels"
+left = "web"
+right = "ios"
+max_diff_pct = 15.0
+
+[[steps]]
+step = "expect_no_errors"

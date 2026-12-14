@@ -1,0 +1,44 @@
+[package]
+name = "wia"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Drive Web, iOS Simulator, Android Emulator and Flutter panes side by side: diff, act, and tail logs together"
+license = "MIT"
+readme = "README.md"
+keywords = ["debugging", "cdp", "simulator", "emulator", "flutter"]
+categories = ["command-line-utilities", "development-tools"]
+resolver = "3"
+
+[lib]
+name = "wia"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wia"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-tungstenite = "0.30.0"
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

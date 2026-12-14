@@ -1,0 +1,43 @@
+# Example wia.toml: copy to your project root and adjust.
+# Without a wia.toml, wia uses these three panes with the defaults shown.
+
+artifacts_dir = ".wia-artifacts"
+log_buffer = 2000
+
+[chrome]
+headless = true
+# bin = "/path/to/chromium"          # otherwise WIA_CHROME_BIN, then auto-detect
+# cdp_url = "http://127.0.0.1:9222"  # attach to a browser you started yourself
+# persistent = true                  # keep one browser (and its tabs) across runs
+
+[diff]
+tolerance = 12
+crop_top_pct = 0.0
+crop_bottom_pct = 0.0
+normalize_size = true
+
+[[panes]]
+id = "web"
+label = "Web"
+kind = "web"
+url_base = "http://localhost:3000"
+no_render = false
+viewport = { width = 1280, height = 800, device_scale_factor = 1.0, mobile = false }
+
+[[panes]]
+id = "ios"
+label = "iOS Simulator"
+kind = "ios_sim"
+url_base = "http://localhost:3000"
+# device_id = "<simulator UDID or name>"  # default: first booted simulator
+# app_id = "com.example.app"              # relaunched by `wia reload`
+# flutter_vm_uri = "http://127.0.0.1:50300/xxxx=/"
+
+[[panes]]
+id = "android"
+label = "Android Emulator"
+kind = "android_emu"
+# The emulator reaches the host's localhost through 10.0.2.2.
+url_base = "http://10.0.2.2:3000"
+# device_id = "emulator-5554"
+# app_id = "com.example.app"
