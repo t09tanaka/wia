@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wia dashboard</title>
+<style>
+:root{
+  --bg:#0d1117;--panel:#161b22;--panel2:#1c232c;--border:#2d3541;--text:#d7dde5;--muted:#8b95a3;
+  --accent:#4c9aff;--accent-bg:#1b3556;--ok:#3fb950;--warn:#d29922;--err:#f85149;--info:#58a6ff;--debug:#8b95a3;
+  --logs-h:280px;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-rows:auto auto minmax(0,1fr) 6px var(--logs-h);overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{background:var(--panel2);border:1px solid var(--border);border-radius:5px;padding:4px 10px;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+button.on{background:var(--accent-bg);border-color:var(--accent);color:#fff}
+input[type=text],input[type=number],select{background:#0b0f14;border:1px solid var(--border);border-radius:5px;padding:4px 8px;min-width:0}
+input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:-1px}
+label{display:inline-flex;align-items:center;gap:5px;color:var(--muted);white-space:nowrap}
+.muted{color:var(--muted)}
+.mono{font-family:var(--mono)}
+
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--border)}
+header h1{margin:0;font-size:16px;letter-spacing:.5px}
+.seg{display:inline-flex}.seg button{border-radius:0}.seg button:first-child{border-radius:5px 0 0 5px}.seg button:last-child{border-radius:0 5px 5px 0;border-left:0}
+#url{flex:1 1 220px;min-width:140px;max-width:520px}
+#status{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--muted);min-width:0}
+#status .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+#status.busy .dot{background:var(--warn);animation:pulse 1s infinite}
+#status.err .dot{background:var(--err)}
+#status span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@keyframes pulse{50%{opacity:.25}}
+
+#tabs{display:flex;gap:2px;padding:6px 12px 0;background:var(--panel);border-bottom:1px solid var(--border)}
+#tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:6px 12px;color:var(--muted)}
+#tabs button.on{color:#fff;border-bottom-color:var(--accent);background:none}
+
+main{min-height:0;display:flex;flex-direction:column}
+.view{flex:1;min-height:0;display:none}
+.view.on{display:flex;flex-direction:column}
+#grid{flex:1;min-height:0;display:grid;gap:8px;padding:8px;overflow:auto}
+.pane{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.phead{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:6px 8px;border-bottom:1px solid var(--border)}
+.phead b{font-size:13px}
+.chip{font-size:11px;padding:0 6px;border-radius:9px;border:1px solid var(--border);color:var(--muted)}
+.badge{font-size:11px;padding:0 7px;border-radius:9px;font-weight:600}
+.badge.ready{background:#13321c;color:var(--ok)}.badge.unavailable{background:#3a2d0d;color:var(--warn)}.badge.error{background:#3d1414;color:var(--err)}
+.pmeta{flex-basis:100%;display:flex;gap:8px;color:var(--muted);font-size:11px;min-width:0}
+.pmeta span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.phead button{margin-left:auto;padding:1px 8px;font-size:11px}
+.shot{position:relative;flex:1;min-height:80px;background:#05070a}
+.shot img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;cursor:crosshair;user-select:none;-webkit-user-drag:none}
+.shot .empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;text-align:center;color:var(--muted);white-space:pre-wrap;overflow:auto}
+.shot .empty.err{color:var(--err)}
+.marker{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:2px solid #ff5ea8;border-radius:50%;background:rgba(255,94,168,.3);pointer-events:none;animation:ping .9s ease-out forwards}
+@keyframes ping{to{transform:scale(1.8);opacity:0}}
+.uipanel{flex:0 0 34%;min-height:60px;overflow:auto;border-top:1px solid var(--border);padding:6px 8px;font:11px/1.45 var(--mono);background:#0b0f14;white-space:pre}
+.uipanel .e{color:var(--err)}
+.hint{padding:0 12px 6px;color:var(--muted);font-size:11px}
+.opt{display:inline-flex;align-items:center;gap:6px}
+
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--panel)}
+.bar input[type=number]{width:64px}
+.bar .only{display:none}
+#cmp[data-mode=overlay] .only.overlay,#cmp[data-mode=pixel] .only.pixel,#cmp[data-mode=structure] .only.structure{display:inline-flex}
+#cmpbody{flex:1;min-height:0;position:relative;overflow:auto}
+#stage{position:absolute;inset:8px;background:#05070a;border:1px solid var(--border);border-radius:6px;overflow:hidden;touch-action:none;cursor:ew-resize;user-select:none}
+#stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#stage .line{position:absolute;top:0;bottom:0;width:2px;background:var(--accent);box-shadow:0 0 0 1px #000a;pointer-events:none}
+#stage .line::after{content:"\21C4";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--accent);color:#fff;border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center}
+#stage .tag{position:absolute;top:6px;padding:1px 7px;background:#000a;border-radius:4px;font-size:11px}
+.pxwrap{padding:10px 12px;display:flex;flex-direction:column;gap:8px;height:100%}
+.stats{display:flex;gap:18px;flex-wrap:wrap}
+.stat b{display:block;font-size:20px}
+.stat{color:var(--muted)}
+.pxwrap .shot{border:1px solid var(--border);border-radius:6px}
+.pxwrap .shot img{cursor:default}
+.sdiff{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px 12px;min-height:100%}
+.sdiff .col{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:8px;min-width:0}
+.sdiff h4{margin:0 0 6px;font-size:12px}
+.sdiff ul{margin:0;padding:0;list-style:none;font:11px/1.5 var(--mono);word-break:break-all}
+.sdiff li{padding:1px 0;border-bottom:1px solid #20262f}
+.msg{padding:20px;color:var(--muted)}
+
+#split{background:var(--border);cursor:row-resize}
+#split:hover,#split.drag{background:var(--accent)}
+
+#logs{min-height:0;display:flex;flex-direction:column;background:var(--panel)}
+#lbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:5px 10px;border-bottom:1px solid var(--border)}
+#lq{width:220px}
+.lv{padding:1px 8px;font-size:11px;font-weight:600;opacity:.45}
+.lv.on{opacity:1;background:var(--panel2)}
+.lv[data-l=error]{color:var(--err)}.lv[data-l=warn]{color:var(--warn)}.lv[data-l=info]{color:var(--info)}.lv[data-l=debug]{color:var(--debug)}
+#ws{margin-left:auto;font-size:11px;color:var(--muted)}
+#ws.open{color:var(--ok)}#ws.closed{color:var(--err)}
+#lcols{flex:1;min-height:0;display:grid;gap:1px;background:var(--border)}
+.lcol{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--bg)}
+.lcol h5{margin:0;padding:2px 8px;font-size:11px;background:var(--panel2);color:var(--muted);display:flex;justify-content:space-between}
+.lrows{flex:1;overflow:auto;font:11.5px/1.45 var(--mono);padding:2px 0}
+.row{display:flex;gap:8px;padding:0 8px;white-space:pre-wrap;word-break:break-word}
+.row:hover{background:#ffffff0a}
+.row .t{color:var(--muted);flex:none}.row .s{color:var(--muted);flex:none}
+.row .p{flex:none;color:var(--accent)}
+.row .m{min-width:0;flex:1}
+.row.error .m{color:var(--err)}.row.warn .m{color:var(--warn)}.row.debug .m{color:var(--debug)}.row.info .m{color:var(--text)}
+.row .lvl{flex:none;width:5ch;font-weight:600}
+.row.error .lvl{color:var(--err)}.row.warn .lvl{color:var(--warn)}.row.info .lvl{color:var(--info)}.row.debug .lvl{color:var(--debug)}
+
+#toasts{position:fixed;top:54px;right:12px;display:flex;flex-direction:column;gap:6px;z-index:10;max-width:min(520px,90vw)}
+.toast{background:#2a1416;border:1px solid var(--err);border-radius:6px;padding:8px 12px;box-shadow:0 4px 14px #0008;cursor:pointer;white-space:pre-wrap;word-break:break-word}
+.toast.info{background:var(--panel2);border-color:var(--border)}
+</style>
+</head>
+<body>
+<header>
+  <h1>wia</h1>
+  <div class="seg" id="presets">
+    <button data-preset="fast">Fast 3-Pane</button><button data-preset="default">Native W/I/A</button>
+  </div>
+  <label><input type="checkbox" id="norender"> No-Render</label>
+  <input type="text" id="url" placeholder="URL or path, e.g. / or /login" spellcheck="false">
+  <button id="b-nav">Navigate All</button>
+  <button id="b-cap">Capture All</button>
+  <button id="b-insp">Inspect Fast</button>
+  <button id="b-rel">Reload</button>
+  <button id="b-hot">Hot Reload</button>
+  <div id="status"><i class="dot"></i><span>connecting...</span></div>
+</header>
+<div id="tabs">
+  <button data-mode="live" class="on">3-Pane Live</button>
+  <button data-mode="overlay">Overlay Slider</button>
+  <button data-mode="pixel">Pixel Diff</button>
+  <button data-mode="structure">Structure Diff</button>
+</div>
+<main>
+  <section class="view on" id="v-live">
+    <div id="grid"></div>
+    <div class="hint"><label class="opt"><input type="checkbox" id="recap" checked> re-capture after tap</label> &nbsp; Click a screenshot to tap the same position (in %) on all panes.</div>
+  </section>
+  <section class="view" id="cmp" data-mode="overlay">
+    <div class="bar">
+      <label>Left <select id="selL"></select></label>
+      <label>Right <select id="selR"></select></label>
+      <span class="only pixel"><label>Crop top % <input type="number" id="cropT" value="0" min="0" max="100" step="1"></label></span>
+      <span class="only pixel"><label>Crop bottom % <input type="number" id="cropB" value="0" min="0" max="100" step="1"></label></span>
+      <span class="only pixel"><label>Tolerance <input type="number" id="tol" value="12" min="0" max="255" step="1"></label></span>
+      <span class="only pixel"><label><input type="checkbox" id="norm" checked> normalize size</label></span>
+      <span class="only structure"><label><input type="checkbox" id="roles"> include roles</label></span>
+      <button id="b-diff" class="only pixel structure">Run diff</button>
+      <span class="only overlay muted">Drag in the image to move the divider. Uses the latest captures (Capture All to refresh).</span>
+    </div>
+    <div id="cmpbody"></div>
+  </section>
+</main>
+<div id="split" title="Drag to resize"></div>
+<section id="logs">
+  <div id="lbar">
+    <div class="seg" id="lview"><button data-v="split" class="on">Split</button><button data-v="merged">Merged</button></div>
+    <input type="text" id="lq" placeholder="filter (regex or text)" spellcheck="false">
+    <span class="seg" id="lvls">
+      <button class="lv on" data-l="error">ERROR</button><button class="lv on" data-l="warn">WARN</button><button class="lv on" data-l="info">INFO</button><button class="lv on" data-l="debug">DEBUG</button>
+    </span>
+    <label><input type="checkbox" id="auto" checked> auto-scroll</label>
+    <button id="lclear">Clear</button>
+    <span class="muted" id="lcount"></span>
+    <span id="ws" class="closed">ws: connecting</span>
+  </div>
+  <div id="lcols"></div>
+</section>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const MAX_ROWS = 2000, MAX_LOGS = 5000;
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids) if (c != null && c !== false) e.append(c);
+  return e;
+}
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem("wia." + k); localStorage.setItem("wia." + k, v); } catch (_) { return null; } };
+
+const S = {
+  state: null, tab: "live", busy: 0, uiOpen: new Set(), uiData: {},
+  logs: [], lview: store("lview") === "merged" ? "merged" : "split",
+  levels: new Set(["error", "warn", "info", "debug"]), re: null, ws: null, retry: 0,
+  diff: null, diffKey: "", split: 0.5,
+};
+
+/* ---------- api / status ---------- */
+function setStatus(text, cls) {
+  const s = $("#status"); s.className = cls || ""; $("span", s).textContent = text;
+}
+function toast(msg, kind) {
+  const t = h("div", { class: "toast " + (kind || ""), text: msg, title: "click to dismiss" });
+  t.onclick = () => t.remove();
+  $("#toasts").append(t);
+  while ($("#toasts").children.length > 4) $("#toasts").firstChild.remove();
+  setTimeout(() => t.remove(), kind === "info" ? 3500 : 9000);
+}
+async function api(method, path, body) {
+  const opt = { method };
+  if (body !== undefined) { opt.headers = { "content-type": "application/json" }; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error((data && data.error) || `${method} ${path}: HTTP ${r.status}`);
+  return data;
+}
+/* Run one operation with busy state + timing; errors become toasts. */
+async function op(label, fn) {
+  S.busy++; syncBusy(); setStatus(label + "...", "busy");
+  const t0 = performance.now();
+  try {
+    const res = await fn();
+    const ms = Math.round(performance.now() - t0);
+    const srv = res && typeof res.elapsed_ms === "number" ? ` (server ${res.elapsed_ms} ms)` : "";
+    setStatus(`${label}: ${ms} ms${srv}`, "");
+    return res;
+  } catch (e) {
+    setStatus(`${label} failed`, "err"); toast(`${label}: ${e.message}`);
+    return null;
+  } finally { S.busy--; syncBusy(); }
+}
+function syncBusy() {
+  for (const b of document.querySelectorAll("header button, #b-diff")) b.disabled = S.busy > 0;
+}
+
+/* ---------- state / panes ---------- */
+function applyState(st) {
+  S.state = st;
+  $("#norender").checked = !!st.no_render;
+  for (const b of document.querySelectorAll("#presets button")) b.classList.toggle("on", b.dataset.preset === st.preset);
+  if (st.last_navigation && document.activeElement !== $("#url") && !$("#url").value) $("#url").value = st.last_navigation;
+  const ids = new Set(st.panes.map(p => p.id));
+  S.uiOpen = new Set([...S.uiOpen].filter(i => ids.has(i)));
+  renderGrid(); fillSelects(); renderCmp(); buildLogCols();
+}
+function applyCaptures(list) {
+  if (!S.state || !list) return;
+  for (const c of list) { const p = S.state.panes.find(p => p.id === c.pane_id); if (p) p.last_capture = c; }
+  renderGrid(); renderCmp(false);
+}
+const panes = () => (S.state ? S.state.panes : []);
+
+function renderGrid() {
+  const g = $("#grid"), ps = panes();
+  g.style.gridTemplateColumns = `repeat(${Math.max(ps.length, 1)}, minmax(${ps.length > 4 ? 260 : 0}px, 1fr))`;
+  g.replaceChildren(...ps.map(paneCard));
+}
+function paneCard(p) {
+  const vp = p.viewport ? `${p.viewport.width}×${p.viewport.height}${p.viewport.device_scale_factor > 1 ? " @" + p.viewport.device_scale_factor + "x" : ""}` : "";
+  const shot = h("div", { class: "shot" });
+  if (p.status !== "ready") {
+    shot.append(h("div", { class: "empty err", text: p.error || `pane ${p.status}` }));
+  } else if (p.last_capture) {
+    const img = h("img", { src: p.last_capture.url, alt: p.label, draggable: "false" });
+    img.addEventListener("click", ev => tapAt(img, ev));
+    shot.append(img);
+  } else shot.append(h("div", { class: "empty", text: "No screenshot yet.\nPress Capture All." }));
+  const card = h("div", { class: "pane", "data-pane": p.id },
+    h("div", { class: "phead" },
+      h("b", { text: p.label }), h("span", { class: "chip", text: p.kind }),
+      h("span", { class: "badge " + p.status, text: p.status }),
+      h("button", { class: S.uiOpen.has(p.id) ? "on" : "", text: "UI tree", onclick: () => toggleUi(p.id) }),
+      h("div", { class: "pmeta" }, h("span", { text: vp }), h("span", { class: "mono", title: p.url_base || "", text: (S.uiData[p.id] && S.uiData[p.id].current_url) || p.url_base || "" }),
+        p.last_capture ? h("span", { text: `${p.last_capture.width}×${p.last_capture.height}` }) : null)),
+    shot);
+  if (S.uiOpen.has(p.id)) card.append(uiPanel(p.id));
+  return card;
+}
+function uiPanel(id) {
+  const d = S.uiData[id], box = h("div", { class: "uipanel" });
+  if (!d) { box.textContent = "loading..."; return box; }
+  if (d.error) { box.append(h("div", { class: "e", text: d.error })); return box; }
+  box.append(h("div", { text: d.ui_summary_lines.length ? d.ui_summary_lines.join("\n") : "(no summary lines)" }));
+  for (const e of d.recent_errors || []) box.append(h("div", { class: "e", text: "! " + e }));
+  return box;
+}
+async function loadInspect(ids) {
+  const res = await op("Inspect", () => api("POST", "/api/inspect", { pane_ids: ids, max_lines: 80 }));
+  if (res) { for (const s of res.panes) S.uiData[s.pane_id] = s; }
+  else for (const i of ids) S.uiData[i] = { error: "inspect failed", ui_summary_lines: [], recent_errors: [] };
+  renderGrid();
+}
+function toggleUi(id) {
+  if (S.uiOpen.has(id)) { S.uiOpen.delete(id); renderGrid(); }
+  else { S.uiOpen.add(id); delete S.uiData[id]; renderGrid(); loadInspect([id]); }
+}
+
+async function tapAt(img, ev) {
+  const r = img.getBoundingClientRect(), nw = img.naturalWidth, nh = img.naturalHeight;
+  if (!nw || !nh) return;
+  const k = Math.min(r.width / nw, r.height / nh), dw = nw * k, dh = nh * k;
+  const px = ev.clientX - (r.left + (r.width - dw) / 2), py = ev.clientY - (r.top + (r.height - dh) / 2);
+  if (px < 0 || py < 0 || px > dw || py > dh) return;
+  const x = +(px / dw * 100).toFixed(2), y = +(py / dh * 100).toFixed(2);
+  for (const shot of document.querySelectorAll("#grid .shot")) {
+    const im = $("img", shot); if (!im) continue;
+    const ir = im.getBoundingClientRect(), sr = shot.getBoundingClientRect();
+    const ik = Math.min(ir.width / im.naturalWidth, ir.height / im.naturalHeight), iw = im.naturalWidth * ik, ih = im.naturalHeight * ik;
+    const m = h("i", { class: "marker" });
+    m.style.left = (ir.left - sr.left + (ir.width - iw) / 2 + x / 100 * iw) + "px";
+    m.style.top = (ir.top - sr.top + (ir.height - ih) / 2 + y / 100 * ih) + "px";
+    shot.append(m); setTimeout(() => m.remove(), 950);
+  }
+  const rep = await op(`Tap ${x}%, ${y}%`, () => api("POST", "/api/act", { action: { type: "tap_ratio", x_pct: x, y_pct: y }, capture: $("#recap").checked }));
+  if (rep) handleAct(rep);
+}
+function handleAct(rep) {
+  if (rep.capture) { applyCaptures(rep.capture.captures); reportErrors(rep.capture.errors); }
+  for (const o of rep.outcomes || []) if (!o.ok) toast(`${rep.action} on ${o.pane_id}: ${o.detail || "failed"}`);
+}
+function reportErrors(errs) { for (const e of errs || []) toast(`${e.pane_id}: ${e.error}`); }
+
+/* ---------- header actions ---------- */
+async function refreshPanes() { const st = await api("GET", "/api/panes"); applyState(st); }
+for (const b of document.querySelectorAll("#presets button"))
+  b.onclick = async () => { const st = await op("Configure " + b.dataset.preset, () => api("POST", "/api/configure", { preset: b.dataset.preset })); if (st) applyState(st); };
+$("#norender").onchange = async e => {
+  const want = e.target.checked;
+  const st = await op("No-Render " + (want ? "on" : "off"), () => api("POST", "/api/configure", { no_render: want }));
+  if (st) applyState(st); else e.target.checked = !want;
+};
+async function navigate() {
+  const u = $("#url").value.trim(); if (!u) return toast("Enter a URL or path first.", "info");
+  const rep = await op("Navigate", () => api("POST", "/api/navigate", { url_or_path: u, capture: true }));
+  if (rep) handleAct(rep);
+}
+$("#b-nav").onclick = navigate;
+$("#url").onkeydown = e => { if (e.key === "Enter") navigate(); };
+$("#b-cap").onclick = async () => {
+  const rep = await op("Capture", () => api("POST", "/api/capture", {}));
+  if (rep) { applyCaptures(rep.captures); reportErrors(rep.errors); }
+};
+$("#b-insp").onclick = () => { const ids = panes().map(p => p.id); ids.forEach(i => S.uiOpen.add(i)); loadInspect(ids); };
+for (const [id, path, name] of [["#b-rel", "/api/reload", "Reload"], ["#b-hot", "/api/hot-reload", "Hot Reload"]])
+  $(id).onclick = async () => { const rep = await op(name, () => api("POST", path, { capture: true })); if (rep) handleAct(rep); };
+
+/* ---------- compare tabs ---------- */
+for (const b of document.querySelectorAll("#tabs button")) b.onclick = () => setTab(b.dataset.mode);
+function setTab(m) {
+  S.tab = m;
+  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.mode === m);
+  $("#v-live").classList.toggle("on", m === "live"); $("#cmp").classList.toggle("on", m !== "live");
+  $("#cmp").dataset.mode = m; renderCmp();
+}
+function fillSelects() {
+  for (const [id, def] of [["#selL", 0], ["#selR", 1]]) {
+    const sel = $(id), cur = sel.value;
+    sel.replaceChildren(...panes().map(p => h("option", { value: p.id, text: p.label })));
+    sel.value = panes().some(p => p.id === cur) ? cur : (panes()[def] || panes()[0] || { id: "" }).id;
+    sel.onchange = () => renderCmp();
+  }
+}
+const paneById = id => panes().find(p => p.id === id);
+function renderCmp(full = true) {
+  if (S.tab === "live") return;
+  const body = $("#cmpbody"), L = paneById($("#selL").value), R = paneById($("#selR").value);
+  if (!L || !R) { body.replaceChildren(h("div", { class: "msg", text: "No panes." })); return; }
+  if (S.tab === "overlay") return renderOverlay(body, L, R);
+  const key = [L.id, R.id].join("|");
+  if (!S.diff || S.diffKey !== key) { body.replaceChildren(h("div", { class: "msg", text: "Press Run diff." })); return; }
+  S.tab === "pixel" ? renderPixel(body) : renderStructure(body);
+}
+function renderOverlay(body, L, R) {
+  const lc = L.last_capture, rc = R.last_capture;
+  if (!lc || !rc) { body.replaceChildren(h("div", { class: "msg", text: "Both panes need a screenshot. Press Capture All." })); return; }
+  const stage = h("div", { id: "stage" }), pos = parseFloat(store("slider")) || 50;
+  const right = h("img", { src: rc.url, alt: R.label }), left = h("img", { src: lc.url, alt: L.label });
+  const line = h("div", { class: "line" });
+  const tl = h("span", { class: "tag", text: L.label }), tr = h("span", { class: "tag", text: R.label });
+  tl.style.left = "8px"; tr.style.right = "8px";
+  stage.append(right, left, line, tl, tr);
+  const set = pct => {
+    pct = Math.max(0, Math.min(100, pct));
+    left.style.clipPath = `inset(0 ${100 - pct}% 0 0)`; line.style.left = `calc(${pct}% - 1px)`; store("slider", String(pct));
+  };
+  const move = ev => { const r = stage.getBoundingClientRect(); set((ev.clientX - r.left) / r.width * 100); };
+  stage.onpointerdown = ev => { stage.setPointerCapture(ev.pointerId); move(ev); stage.onpointermove = move; };
+  stage.onpointerup = () => { stage.onpointermove = null; };
+  set(pos); body.replaceChildren(stage);
+}
+$("#b-diff").onclick = async () => {
+  const L = $("#selL").value, R = $("#selR").value;
+  const num = (id, d) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? v : d; };
+  const req = { left: L, right: R, include_roles: $("#roles").checked };
+  if (S.tab === "pixel") Object.assign(req, { crop_top_pct: num("#cropT", 0), crop_bottom_pct: num("#cropB", 0), tolerance: Math.round(num("#tol", 12)), normalize_size: $("#norm").checked });
+  const res = await op("Diff", () => api("POST", "/api/diff", req));
+  if (res) { S.diff = res; S.diffKey = [L, R].join("|"); renderCmp(); }
+};
+function renderPixel(body) {
+  const d = S.diff;
+  if (!d.pixel) { body.replaceChildren(h("div", { class: "msg", text: d.pixel_error || "No pixel result." })); return; }
+  const p = d.pixel, stat = (v, k) => h("div", { class: "stat" }, h("b", { text: v }), k);
+  const shot = h("div", { class: "shot" }, h("img", { src: p.highlight.url, alt: "diff highlight" }));
+  body.replaceChildren(h("div", { class: "pxwrap" },
+    h("div", { class: "stats" }, stat(p.diff_pct.toFixed(3) + " %", "different"), stat(p.diff_pixels.toLocaleString(), "differing pixels"),
+      stat(p.total_pixels.toLocaleString(), "compared"), stat(`${p.width}×${p.height}`, "size"), stat(p.elapsed_ms + " ms", "pixel diff")), shot));
+}
+function renderStructure(body) {
+  const d = S.diff;
+  if (!d.structure) { body.replaceChildren(h("div", { class: "msg", text: d.structure_error || "No structure result." })); return; }
+  const s = d.structure, stat = (v, k) => h("div", { class: "stat" }, h("b", { text: v }), k);
+  const list = (title, items) => h("div", { class: "col" }, h("h4", { text: `${title} (${items.length})` }),
+    h("ul", {}, ...(items.length ? items.map(t => h("li", { text: t })) : [h("li", { class: "muted", text: "(none)" })])));
+  body.replaceChildren(
+    h("div", { class: "stats", style: "padding:10px 12px 0" }, stat((s.similarity_ratio * 100).toFixed(1) + " %", "similarity"), stat(s.common_count, "common"),
+      stat(s.left_count, "left nodes"), stat(s.right_count, "right nodes")),
+    h("div", { class: "sdiff" }, list("only in " + s.left, s.only_in_left), list("only in " + s.right, s.only_in_right)));
+}
+
+/* ---------- logs ---------- */
+function buildMatcher() {
+  const q = $("#lq").value;
+  if (!q) { S.re = null; return; }
+  try { const re = new RegExp(q, "i"); S.re = t => re.test(t); }
+  catch (_) { const lq = q.toLowerCase(); S.re = t => t.toLowerCase().includes(lq); }
+}
+const logVisible = e => S.levels.has(e.level) && (!S.re || S.re(`${e.pane_id} ${e.source} ${e.message}`));
+function fmtTime(ts) {
+  const d = new Date(ts); if (isNaN(d)) return String(ts);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+function logRow(e, withPane) {
+  return h("div", { class: "row " + e.level },
+    h("span", { class: "t", text: fmtTime(e.timestamp) }), h("span", { class: "lvl", text: e.level.toUpperCase() }),
+    withPane ? h("span", { class: "p", text: "[" + e.pane_id + "]" }) : null,
+    h("span", { class: "s", text: e.source }), h("span", { class: "m", text: e.message }));
+}
+let colMap = {};
+function logPaneIds() {
+  const ids = panes().map(p => p.id);
+  for (const e of S.logs) if (!ids.includes(e.pane_id)) ids.push(e.pane_id);
+  return ids;
+}
+function buildLogCols() {
+  const box = $("#lcols"); colMap = {};
+  const ids = S.lview === "merged" ? ["*"] : logPaneIds();
+  box.style.gridTemplateColumns = `repeat(${Math.max(ids.length, 1)}, minmax(0,1fr))`;
+  box.replaceChildren(...ids.map(id => {
+    const rows = h("div", { class: "lrows" }), cnt = h("span", { text: "0" });
+    colMap[id] = { rows, cnt };
+    return h("div", { class: "lcol" }, h("h5", {}, h("span", { text: id === "*" ? "all panes" : id }), cnt), rows);
+  }));
+  for (const e of S.logs) if (logVisible(e)) addRow(e, false);
+  for (const id in colMap) trim(colMap[id]);
+  scrollEnd(); updateCount();
+}
+function addRow(e, live) {
+  const key = S.lview === "merged" ? "*" : e.pane_id;
+  if (!colMap[key]) { if (live) { buildLogCols(); } return; }
+  const c = colMap[key];
+  c.rows.append(logRow(e, S.lview === "merged"));
+  if (live) trim(c);
+}
+function trim(c) {
+  while (c.rows.childElementCount > MAX_ROWS) c.rows.firstChild.remove();
+  c.cnt.textContent = c.rows.childElementCount;
+}
+function scrollEnd() {
+  if (!$("#auto").checked) return;
+  for (const id in colMap) colMap[id].rows.scrollTop = colMap[id].rows.scrollHeight;
+}
+function updateCount() { $("#lcount").textContent = `${S.logs.length} buffered`; }
+let pending = false;
+function pushLog(e) {
+  if (!e || !e.level) return;
+  S.logs.push(e); if (S.logs.length > MAX_LOGS) S.logs.splice(0, S.logs.length - MAX_LOGS);
+  if (logVisible(e)) { addRow(e, true); if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; scrollEnd(); updateCount(); }); } }
+}
+async function loadLogs() {
+  try { const r = await api("GET", "/api/logs?limit=1000"); S.logs = r.entries || []; buildLogCols(); }
+  catch (e) { toast("logs: " + e.message); }
+}
+$("#lq").oninput = () => { buildMatcher(); buildLogCols(); };
+for (const b of document.querySelectorAll("#lvls button"))
+  b.onclick = () => { const l = b.dataset.l; S.levels.has(l) ? S.levels.delete(l) : S.levels.add(l); b.classList.toggle("on", S.levels.has(l)); buildLogCols(); };
+for (const b of document.querySelectorAll("#lview button"))
+  b.onclick = () => { S.lview = b.dataset.v; store("lview", S.lview); syncLview(); buildLogCols(); };
+function syncLview() { for (const b of document.querySelectorAll("#lview button")) b.classList.toggle("on", b.dataset.v === S.lview); }
+$("#auto").onchange = scrollEnd;
+$("#lclear").onclick = async () => { const r = await op("Clear logs", () => api("DELETE", "/api/logs")); if (r) clearLogsLocal(); };
+function clearLogsLocal() { S.logs = []; buildLogCols(); }
+
+/* ---------- websocket ---------- */
+function wsState(cls, text) { const w = $("#ws"); w.className = cls; w.textContent = "ws: " + text; }
+function connect() {
+  wsState("closed", S.retry ? `reconnecting (try ${S.retry})` : "connecting");
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  S.ws = ws;
+  ws.onopen = () => { S.retry = 0; wsState("open", "connected"); };
+  ws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+    switch (m.type) {
+      case "hello": if (m.state) applyState(m.state); else if (m.error) toast("hello: " + m.error); loadLogs(); break;
+      case "log": pushLog(m); break;
+      case "state": applyState(m.state); setStatus("Panes ready", ""); break;
+      case "reconfiguring": setStatus("Reconfiguring panes...", "busy"); break;
+      case "action": if (m.report && m.report.capture) applyCaptures(m.report.capture.captures); break;
+      case "capture": if (m.report) applyCaptures(m.report.captures); break;
+      case "logs_cleared": clearLogsLocal(); break;
+      case "lagged": toast(`Server dropped ${m.skipped} events (slow client). Reloading logs.`, "info"); loadLogs(); break;
+    }
+  };
+  ws.onclose = () => {
+    if (S.ws !== ws) return;
+    S.retry++; wsState("closed", `disconnected, retry in ${Math.min(8, 0.5 * 2 ** Math.min(S.retry, 5)).toFixed(1)}s`);
+    setTimeout(connect, Math.min(8000, 500 * 2 ** Math.min(S.retry, 5)));
+  };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+
+/* ---------- resizable log area ---------- */
+(function () {
+  const sp = $("#split"), root = document.documentElement;
+  const saved = parseInt(store("logh"), 10); if (saved >= 80) root.style.setProperty("--logs-h", saved + "px");
+  sp.onpointerdown = ev => {
+    sp.setPointerCapture(ev.pointerId); sp.classList.add("drag");
+    sp.onpointermove = e => {
+      const hgt = Math.max(80, Math.min(window.innerHeight - 220, window.innerHeight - e.clientY));
+      root.style.setProperty("--logs-h", hgt + "px"); store("logh", String(Math.round(hgt)));
+    };
+  };
+  sp.onpointerup = () => { sp.classList.remove("drag"); sp.onpointermove = null; };
+})();
+
+/* ---------- boot ---------- */
+syncLview(); buildLogCols();
+refreshPanes().then(() => {
+  setStatus("Ready", "");
+  const m = location.hash.slice(1);   // #overlay | #pixel | #structure opens that tab directly
+  if (["overlay", "pixel", "structure"].includes(m)) { setTab(m); if (m !== "overlay") $("#b-diff").click(); }
+}).catch(e => { setStatus("API unreachable", "err"); toast(e.message); });
+connect();
+</script>
+</body>
+</html>

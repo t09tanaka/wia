@@ -88,8 +88,14 @@ impl Orchestrator {
     /// Start every configured pane concurrently. Panes whose target cannot be
     /// reached are kept as unavailable instead of failing the whole start.
     pub async fn start(config: WiaConfig) -> Result<Self> {
-        config.validate()?;
         let logs = LogManager::new(config.log_buffer);
+        Self::start_with_logs(config, logs).await
+    }
+
+    /// Like [`Orchestrator::start`], but panes write into an existing log buffer.
+    /// Long-running servers use this so log subscribers survive a reconfiguration.
+    pub async fn start_with_logs(config: WiaConfig, logs: Arc<LogManager>) -> Result<Self> {
+        config.validate()?;
         let needs_chrome = config.panes.iter().any(|p| p.kind == PaneKind::Web);
         let (chrome, chrome_err) = if needs_chrome {
             match ChromeHost::start(&config.chrome).await {
@@ -478,7 +484,7 @@ impl Orchestrator {
     async fn run_step(
         &self,
         step: &ScenarioStep,
-        pick: &dyn Fn(&Vec<String>) -> Vec<String>,
+        pick: &(dyn Fn(&Vec<String>) -> Vec<String> + Sync),
         started_at: chrono::DateTime<Utc>,
     ) -> Result<(bool, String)> {
         Ok(match step {

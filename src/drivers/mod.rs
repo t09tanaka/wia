@@ -80,6 +80,38 @@ pub fn pct_to_point(x_pct: f64, y_pct: f64, width: f64, height: f64) -> (f64, f6
     (x.round(), y.round())
 }
 
+/// What this machine can drive. Each probe fails on its own (as a message)
+/// so one missing tool never hides the others.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Discovery {
+    pub chrome: std::result::Result<String, String>,
+    pub ios_simulators: std::result::Result<Vec<ios::SimDevice>, String>,
+    pub idb: Option<String>,
+    pub android_devices: std::result::Result<Vec<android::AdbDevice>, String>,
+    pub android_avds: std::result::Result<Vec<String>, String>,
+}
+
+impl Discovery {
+    /// Probe browsers, simulators, Android devices and AVDs concurrently.
+    pub async fn probe() -> Self {
+        let chrome = web::resolve_chrome_bin(None).map(|p| p.display().to_string()).map_err(|e| e.to_string());
+        let android_devices = async {
+            match android::resolve_adb() {
+                Ok(a) => android::list_devices(&a).await.map_err(|e| format!("{e:#}")),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let (sims, android_devices, avds) = tokio::join!(ios::list_devices(), android_devices, android::list_avds());
+        Self {
+            chrome,
+            ios_simulators: sims.map_err(|e| format!("{e:#}")),
+            idb: process::which("idb").map(|p| p.display().to_string()),
+            android_devices,
+            android_avds: avds.map_err(|e| format!("{e:#}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
