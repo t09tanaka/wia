@@ -1,6 +1,7 @@
 //! Command-line interface.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -9,11 +10,13 @@ use serde::Serialize;
 
 use crate::config::WiaConfig;
 use crate::diff::{DiffOptions, StructureOptions};
-use crate::drivers::web::{resolve_chrome_bin, ChromeHost};
-use crate::drivers::{android, ios};
+use crate::drivers::web::ChromeHost;
+use crate::drivers::{android, Discovery};
 use crate::logs::{format_entry, LogFilter};
+use crate::mcp::McpServer;
 use crate::model::{Action, LogLevel, LogSource, Scenario};
 use crate::orchestrator::{Orchestrator, PaneOutcome};
+use crate::session::Session;
 
 #[derive(Debug, Parser)]
 #[command(name = "wia", version, about = "Drive Web, iOS Simulator, Android Emulator and Flutter panes side by side")]
@@ -153,9 +156,15 @@ pub enum Command {
     },
     /// Run a scenario file (TOML or JSON).
     Scenario { file: PathBuf },
-    /// Three-pane web UI (Phase 2).
-    Serve,
-    /// MCP server for agents (Phase 2).
+    /// Three-pane web dashboard: live screenshots, synced taps, diffs and logs.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// 0 picks a free port.
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+    },
+    /// MCP server for agents on stdin / stdout (logs go to stderr).
     Mcp,
 }
 
@@ -251,13 +260,8 @@ pub async fn run(cli: Cli) -> Result<i32> {
             println!("{}", if stopped { "stopped" } else { "not running" });
             return Ok(0);
         }
-        Command::Serve | Command::Mcp => {
-            eprintln!(
-                "`wia {}` arrives in Phase 2",
-                if matches!(cli.command, Command::Serve) { "serve" } else { "mcp" }
-            );
-            return Ok(2);
-        }
+        Command::Serve { host, port } => return serve(&cli, host, *port).await,
+        Command::Mcp => return mcp(&cli).await,
         _ => {}
     }
 
@@ -550,10 +554,82 @@ async fn run_with(cli: &Cli, orch: &Orchestrator) -> Result<i32> {
             }
             Ok(code(report.passed))
         }
-        Command::Devices | Command::Emulator { .. } | Command::Chrome { .. } | Command::Serve | Command::Mcp => {
+        Command::Devices | Command::Emulator { .. } | Command::Chrome { .. } | Command::Serve { .. } | Command::Mcp => {
             unreachable!("handled before the panes start")
         }
     }
+}
+
+/// Resolves on Ctrl-C or SIGTERM.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// A session for `serve` / `mcp`, started in the background so the first request is quick.
+fn start_session(cli: &Cli) -> Result<Arc<Session>> {
+    let cfg = cli.load_config()?;
+    if cfg.panes.is_empty() {
+        bail!("no panes selected");
+    }
+    let label = match (&cli.preset, &cli.config) {
+        (Some(p), _) => p.clone(),
+        (None, Some(_)) => "config".to_string(),
+        (None, None) if std::path::Path::new(crate::config::DEFAULT_CONFIG_FILE).exists() => "config".to_string(),
+        (None, None) => "default".to_string(),
+    };
+    let session = Session::new(cfg, &label);
+    let warm = session.clone();
+    tokio::spawn(async move {
+        match warm.warm_up().await {
+            Ok(()) => {
+                if let Ok(state) = warm.state().await {
+                    for p in state.panes.iter().filter(|p| p.error.is_some()) {
+                        tracing::warn!(pane = %p.id, "unavailable: {}", p.error.as_deref().unwrap_or("?"));
+                    }
+                }
+            }
+            Err(e) => tracing::error!("starting panes: {e:#}"),
+        }
+    });
+    Ok(session)
+}
+
+async fn serve(cli: &Cli, host: &str, port: u16) -> Result<i32> {
+    let (listener, addr) = crate::server::bind(host, port).await?;
+    if !addr.ip().is_loopback() {
+        eprintln!("warn: the dashboard has no authentication and is reachable on {addr}");
+    }
+    let session = start_session(cli)?;
+    println!("wia dashboard: http://{addr}/");
+    crate::server::serve(session, listener, stop_signal()).await?;
+    Ok(0)
+}
+
+async fn mcp(cli: &Cli) -> Result<i32> {
+    // stdout belongs to JSON-RPC: nothing else may print there.
+    let session = start_session(cli)?;
+    let server = Arc::new(McpServer::new(session.clone()));
+    tokio::select! {
+        r = crate::mcp::serve(server, tokio::io::stdin(), tokio::io::stdout()) => r?,
+        _ = stop_signal() => session.shutdown().await,
+    }
+    Ok(0)
 }
 
 fn print_log(json: bool, e: &crate::model::LogEntry) -> Result<()> {
@@ -566,26 +642,12 @@ fn print_log(json: bool, e: &crate::model::LogEntry) -> Result<()> {
 }
 
 async fn devices(json: bool) -> Result<i32> {
-    let chrome = resolve_chrome_bin(None).map(|p| p.display().to_string()).map_err(|e| e.to_string());
-    let sims = ios::list_devices().await.map_err(|e| format!("{e:#}"));
-    let adb = android::resolve_adb();
-    let adb_devices = match &adb {
-        Ok(a) => android::list_devices(a).await.map_err(|e| format!("{e:#}")),
-        Err(e) => Err(e.to_string()),
-    };
-    let avds = android::list_avds().await.map_err(|e| format!("{e:#}"));
-    let idb = crate::drivers::process::which("idb").map(|p| p.display().to_string());
+    let found = Discovery::probe().await;
     if json {
-        let v = serde_json::json!({
-            "chrome": chrome,
-            "ios_simulators": sims,
-            "idb": idb,
-            "android_devices": adb_devices,
-            "android_avds": avds,
-        });
-        print_json(&v)?;
+        print_json(&found)?;
         return Ok(0);
     }
+    let Discovery { chrome, ios_simulators: sims, idb, android_devices: adb_devices, android_avds: avds } = found;
     match &chrome {
         Ok(p) => println!("chrome:   {p}"),
         Err(e) => println!("chrome:   (none) {e}"),

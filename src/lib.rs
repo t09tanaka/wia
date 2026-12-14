@@ -12,8 +12,11 @@ pub mod diff;
 pub mod drivers;
 pub mod error;
 pub mod logs;
+pub mod mcp;
 pub mod model;
 pub mod orchestrator;
+pub mod server;
+pub mod session;
 
 pub use config::{PaneConfig, WiaConfig};
 pub use error::WiaError;

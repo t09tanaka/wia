@@ -25,6 +25,10 @@ pub enum WiaError {
 
     #[error("`{cmd}` failed ({status}): {stderr}")]
     Command { cmd: String, status: String, stderr: String },
+
+    /// A request from a client (HTTP API, MCP tool call) that cannot be served as given.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 impl WiaError {

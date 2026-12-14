@@ -10,8 +10,11 @@ turns off animations, and reads pages through a light UI tree instead of
 screenshots, so a full observe–act loop takes a few milliseconds to a few
 hundred.
 
-> Status: Phase 1 (core, drivers, diff, logs, CLI). The three-pane web UI
-> (`wia serve`) and the MCP server (`wia mcp`) come in Phase 2.
+Three ways in:
+
+- **CLI**: one command per step (`wia open`, `wia tap`, `wia diff`, …).
+- **`wia serve`**: a local three-pane dashboard in the browser.
+- **`wia mcp`**: an MCP server so an AI agent can drive every pane itself.
 
 ## Install
 
@@ -69,6 +72,131 @@ For web panes, either:
   Stop it with `wia chrome stop`.
 - or point `chrome.cdp_url` at a browser you started yourself.
 
+## Dashboard: `wia serve`
+
+```sh
+wia serve                                  # http://127.0.0.1:7777/ with the default three panes
+wia --preset fast serve --port 7788        # three render-free Chrome viewports
+wia -c wia.toml serve --host 127.0.0.1     # your own panes
+```
+
+One page, embedded in the binary (no Node or npm needed):
+
+- **Header**: switch presets (`Fast 3-Pane` / `Native W/I/A`), toggle
+  `No-Render`, open a URL or path on every pane, and capture, inspect,
+  reload or hot reload them all at once.
+- **Panes**: one column per pane with its latest screenshot. Click a
+  screenshot to tap the same relative spot (`x%`, `y%`) on every pane, then
+  re-capture if you ask for it.
+- **Compare**: `3-Pane Live`, `Overlay Slider` (two panes on top of each other
+  with a draggable divider), `Pixel Diff` (difference percentage and a red
+  highlight image) and `Structure Diff` (texts only on one side, without
+  rendering).
+- **Logs**: every pane's console, network, simulator, logcat and Flutter lines,
+  live over a WebSocket. Split into columns or merged into one timeline, with
+  a keyword or regex filter, level toggles, clear and auto-scroll.
+
+The dashboard has no authentication. It listens on `127.0.0.1` by default;
+bind another address only on a network you trust.
+
+The JSON API behind it is usable on its own:
+
+| Method | Path | Body / query |
+|---|---|---|
+| GET | `/api/health`, `/api/panes`, `/api/devices` | |
+| POST | `/api/configure` | `{"preset":"fast"}`, `{"panes":[…]}`, `{"no_render":false}` |
+| POST | `/api/navigate` | `{"url_or_path":"/login","pane_ids":["web"],"capture":true}` |
+| POST | `/api/act` | `{"action":{"type":"tap_ratio","x_pct":50,"y_pct":30},"capture":true}` |
+| POST | `/api/reload`, `/api/hot-reload` | `{"pane_ids":[…]}` (optional) |
+| POST | `/api/inspect`, `/api/ui-tree` | `{"pane_ids":[…],"max_lines":80}` (optional) |
+| POST | `/api/capture` | `{"pane_ids":[…]}` (optional); images at `/api/captures/<id>.png` |
+| POST | `/api/diff` | `{"left":"web","right":"ios","crop_top_pct":5,"tolerance":12}` (pixel + structure) |
+| GET / DELETE | `/api/logs` | `?pane_ids=a,b&levels=error,warn&query=regex&since_secs=60&limit=200` |
+| GET | `/ws` | WebSocket: `log`, `state`, `action`, `capture`, `logs_cleared` events |
+
+## Agents: `wia mcp`
+
+`wia mcp` speaks the Model Context Protocol over stdio (one JSON-RPC message
+per line; protocol versions `2024-11-05`, `2025-03-26` and `2025-06-18`).
+stdout carries only protocol messages; logs go to stderr. The panes, the
+browser and the log streams stay up between tool calls, so each call costs
+only the work it does.
+
+| Tool | What it does |
+|---|---|
+| `list_targets` | Local browsers, simulators, Android devices and AVDs, plus the panes and their status |
+| `configure_panes` | Switch to `fast` / `default`, set custom panes, or force `no_render` on or off |
+| `inspect_fast` | URL, condensed UI tree and recent errors per pane, without rendering |
+| `diff_structure` | Texts only on the left / right, common count and similarity of two panes |
+| `navigate_all` | Open a URL or path on every pane; returns results and new error logs |
+| `act_all` | `tap_ratio`, `tap_target`, `type_text`, `scroll`, `reload`, `hot_reload`, `wait_ms` on every pane |
+| `capture_all` | Screenshot every pane at once (paths and sizes; inline images with `include_base64`) |
+| `diff_panes` | Pixel diff of two panes: percentage, pixel count and a highlight PNG |
+| `get_logs` / `clear_logs` | Read (by pane, level, regex, age, count) or empty the log buffers |
+| `ui_tree` | Full UI trees with ids and bounds |
+| `run_scenario` | Run a list of steps (act, capture, diffs, expectations) and return a report |
+
+Agents should start render-free (`navigate_all` → `inspect_fast` →
+`diff_structure`) and use `capture_all` / `diff_panes` only when the pixels
+matter.
+
+**Claude Code**:
+
+```sh
+claude mcp add wia -- wia --preset fast mcp
+```
+
+or in `.mcp.json` at the project root:
+
+```json
+{
+  "mcpServers": {
+    "wia": {
+      "command": "wia",
+      "args": ["--preset", "fast", "mcp"]
+    }
+  }
+}
+```
+
+**Claude Desktop** (`claude_desktop_config.json`) and **Antigravity**
+(`mcp_config.json`, from the agent panel's MCP server settings) use the same
+shape. Give the full path to the binary when the app does not see your
+shell's `PATH`, and pass a config file to use your own panes:
+
+```json
+{
+  "mcpServers": {
+    "wia": {
+      "command": "/absolute/path/to/wia",
+      "args": ["--config", "/absolute/path/to/project/wia.toml", "mcp"],
+      "env": { "WIA_LOG": "warn" }
+    }
+  }
+}
+```
+
+## No-Render mode
+
+`no_render = true` on a web pane (the `fast` preset turns it on for all three;
+the dashboard's toggle and `configure_panes` set it for every pane) makes the
+browser skip work an agent does not need:
+
+- images, media and web fonts are blocked, so pages finish loading without
+  waiting for them;
+- CSS animations and transitions are off, so the page settles at once;
+- observation goes through the UI tree (`inspect_fast`, `diff_structure`,
+  `ui_tree`) instead of screenshots.
+
+Text, layout, scripts, network requests and console logs behave as usual, so
+navigation, taps, typing and structural diffs stay meaningful. Screenshots
+still work but show the page without images; turn it off to compare pixels
+for visual regressions. Toggling restarts the panes and reopens the last URL.
+
+`wia serve` and `wia mcp` own their browser while they run: they start a
+private headless Chrome even under the `fast` preset (whose `persistent`
+browser is meant for one-shot CLI commands) and close it on exit.
+
 ## Configuration
 
 ```toml
@@ -108,9 +236,13 @@ flutter_vm_uri = "http://127.0.0.1:50300/xxxx=/"
 ## Development
 
 ```sh
-cargo test                     # unit tests + a real-Chrome end-to-end test (skipped without Chrome)
+cargo test                     # unit tests + real-Chrome end-to-end tests (skipped without Chrome)
 cargo clippy --all-targets -- -D warnings
 ```
+
+The dashboard is `assets/index.html`, embedded at build time. While editing
+it, `WIA_UI_FILE=assets/index.html wia serve` serves the file from disk on
+every reload instead.
 
 ## License
 

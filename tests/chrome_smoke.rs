@@ -2,11 +2,9 @@
 //! Skipped (with a note) when no browser is installed.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+mod common;
 use wia::config::{ChromeConfig, PaneConfig, WiaConfig};
 use wia::diff::{decode_png, DiffOptions, StructureOptions};
 use wia::drivers::web::{resolve_chrome_bin, ChromeHost, WebDriver};
@@ -32,56 +30,6 @@ const PAGE: &str = r#"<!doctype html><html><head><title>wia smoke</title>
 <div style="height:2000px">tall</div>
 <script>console.error('boom from page'); fetch('/missing').catch(() => {});</script>
 </body></html>"#;
-
-fn red_png() -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
-    wia::diff::encode_png(&img).unwrap()
-}
-
-/// Minimal HTTP/1.1 server: `/`, `/pic.png`, `/slow.png` (delayed), everything else 404.
-async fn serve() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let png = Arc::new(red_png());
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
-            let png = png.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let mut n = 0;
-                while n < buf.len() {
-                    match sock.read(&mut buf[n..]).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(k) => n += k,
-                    }
-                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (status, ctype, body): (&str, &str, Vec<u8>) = match path.as_str() {
-                    "/" => ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
-                    "/pic.png" => ("200 OK", "image/png", png.to_vec()),
-                    "/slow.png" => {
-                        tokio::time::sleep(Duration::from_millis(SLOW_IMAGE_MS)).await;
-                        ("200 OK", "image/png", png.to_vec())
-                    }
-                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-                let _ = sock.shutdown().await;
-            });
-        }
-    });
-    base
-}
 
 fn web_pane(id: &str, base: &str, no_render: bool, dsf: f64) -> PaneConfig {
     let mut p = PaneConfig::new(id, PaneKind::Web);
@@ -115,7 +63,7 @@ async fn chrome_end_to_end() {
         eprintln!("skipping chrome smoke test: {e}");
         return;
     }
-    let base = serve().await;
+    let base = common::serve(PAGE, SLOW_IMAGE_MS).await;
     let url = format!("{base}/");
 
     // --- Driver level: no_render really blocks images and animations, and is faster.
@@ -314,6 +262,14 @@ text = "this text is absent"
     let path = work.path().join(v[0]["path"].as_str().unwrap());
     assert_eq!(decode_png(&std::fs::read(path).unwrap()).unwrap().dimensions(), (320, 240));
 
-    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_wia")).arg("mcp").output().await.unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    // `wia mcp` with stdin already at EOF stops cleanly and prints nothing on stdout.
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_wia"))
+        .args(["-c", "/dev/null", "-p", "web", "mcp"])
+        .current_dir(work.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty());
 }
