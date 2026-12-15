@@ -15,7 +15,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, RwLock, RwLockReadGuard};
+use tokio::sync::{broadcast, watch, RwLock, RwLockReadGuard};
 
 use crate::config::{PaneConfig, WiaConfig};
 use crate::diff::{DiffOptions, StructureDiff, StructureOptions};
@@ -304,6 +304,11 @@ pub struct Session {
     seq: AtomicU64,
     started: Instant,
     closed: AtomicBool,
+    /// While set and not yet `true`, panes wait before starting (`wia up` holds
+    /// them until the `start_cmd`s are ready).
+    start_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// Opened on the panes right after they first start.
+    initial_nav: Mutex<Option<(String, Vec<String>)>>,
 }
 
 /// Long-lived servers own their browser for their whole life: a shared
@@ -328,7 +333,64 @@ impl Session {
             seq: AtomicU64::new(0),
             started: Instant::now(),
             closed: AtomicBool::new(false),
+            start_gate: Mutex::new(None),
+            initial_nav: Mutex::new(None),
         })
+    }
+
+    /// Hold the panes until `gate` turns `true` (or its sender is dropped).
+    /// Requests that need the panes wait meanwhile; `initialize` / `tools/list` do not.
+    pub fn set_start_gate(&self, gate: watch::Receiver<bool>) {
+        *self.start_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Navigate `pane_ids` (all when empty) to `url_or_path` as soon as the panes
+    /// first start, before any request sees them.
+    pub fn set_initial_navigation(&self, url_or_path: &str, pane_ids: Vec<String>) {
+        *self.initial_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some((url_or_path.to_string(), pane_ids));
+    }
+
+    /// Point a pane at a Flutter VM Service (found in `flutter run` output).
+    /// Running panes restart to attach; returns whether anything changed.
+    pub async fn attach_flutter_vm(&self, pane_id: &str, uri: &str) -> Result<bool> {
+        crate::drivers::flutter::normalize_vm_uri(uri).map_err(|e| invalid(format!("{e:#}")))?;
+        self.update_pane(pane_id, |p| {
+            let changed = p.flutter_vm_uri.as_deref() != Some(uri);
+            p.flutter_vm_uri = Some(uri.to_string());
+            changed
+        })
+        .await
+    }
+
+    /// Set the device a pane drives (the simulator / emulator `wia up` resolved or booted).
+    pub async fn set_device_id(&self, pane_id: &str, device_id: &str) -> Result<bool> {
+        self.update_pane(pane_id, |p| {
+            let changed = p.device_id.as_deref() != Some(device_id);
+            p.device_id = Some(device_id.to_string());
+            changed
+        })
+        .await
+    }
+
+    async fn update_pane(&self, pane_id: &str, f: impl FnOnce(&mut PaneConfig) -> bool) -> Result<bool> {
+        let (cfg, preset) = {
+            let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let pane = cur
+                .config
+                .panes
+                .iter_mut()
+                .find(|p| p.id == pane_id)
+                .ok_or_else(|| anyhow::Error::from(WiaError::UnknownPane(pane_id.to_string())))?;
+            if !f(pane) {
+                return Ok(false);
+            }
+            (cur.config.clone(), cur.preset.clone())
+        };
+        // Panes that are not running yet pick the change up when they start.
+        if self.orch.read().await.is_some() {
+            self.restart(cfg, preset).await?;
+        }
+        Ok(true)
     }
 
     pub fn logs(&self) -> &Arc<LogManager> {
@@ -368,6 +430,11 @@ impl Session {
                 return Ok(g);
             }
         }
+        let gate = self.start_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(mut gate) = gate {
+            // A dropped sender opens the gate too.
+            let _ = gate.wait_for(|open| *open).await;
+        }
         {
             let mut w = self.orch.write().await;
             if self.closed.load(Ordering::SeqCst) {
@@ -376,6 +443,18 @@ impl Session {
             if w.is_none() {
                 let cfg = self.config();
                 let o = Orchestrator::start_with_logs(cfg, self.logs.clone()).await?;
+                let first = self.initial_nav.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((url, panes)) = first {
+                    match o.navigate_all(&url, &panes).await {
+                        Ok(out) => {
+                            for f in out.iter().filter(|o| !o.ok) {
+                                tracing::warn!(pane = %f.pane_id, "initial navigation: {}", f.detail.as_deref().unwrap_or("?"));
+                            }
+                        }
+                        Err(e) => tracing::warn!("initial navigation: {e:#}"),
+                    }
+                    *self.last_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
+                }
                 *w = Some(o);
             }
         }
@@ -473,6 +552,11 @@ impl Session {
             let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
             Self::plan_config(&cur.config, &cur.preset, req)?
         };
+        self.restart(cfg, preset).await
+    }
+
+    /// Stop the panes, switch to `cfg` and start them again.
+    async fn restart(&self, cfg: WiaConfig, preset: String) -> Result<PanesState> {
         self.emit(SessionEvent::Reconfiguring);
         {
             let mut w = self.orch.write().await;
@@ -868,6 +952,45 @@ mod tests {
         assert_eq!((st.preset.as_str(), st.panes[0].id.as_str()), ("custom", "flutter2"));
         s.logs().push(LogEntry::now("flutter2", LogLevel::Info, LogSource::Flutter, "still here"));
         assert_eq!(logs.recv().await.unwrap().message, "still here");
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_gate_holds_panes_and_late_vm_uris_restart_them() {
+        let mut cfg = WiaConfig::default();
+        let mut f = PaneConfig::new("app", PaneKind::FlutterVm);
+        f.start_cmd = Some("flutter run".into());
+        cfg.panes = vec![f];
+        let s = Session::new(cfg, "config");
+        let (open, gate) = watch::channel(false);
+        s.set_start_gate(gate);
+
+        // Before the gate opens: config changes only, nothing starts.
+        assert!(s.attach_flutter_vm("app", "http://127.0.0.1:9/a=/").await.unwrap());
+        assert!(!s.attach_flutter_vm("app", "http://127.0.0.1:9/a=/").await.unwrap(), "same URI twice");
+        assert!(s.attach_flutter_vm("app", "not a uri").await.is_err());
+        assert!(s.attach_flutter_vm("nope", "http://127.0.0.1:9/a=/").await.is_err());
+        assert!(s.set_device_id("app", "emulator-5554").await.unwrap());
+        let waiting = {
+            let s = s.clone();
+            tokio::spawn(async move { s.state().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "panes wait for the gate");
+        assert!(s.orch.read().await.is_none());
+
+        open.send(true).unwrap();
+        let st = waiting.await.unwrap().unwrap();
+        assert_eq!(st.panes[0].status, PaneStatus::Unavailable, "nothing listens on port 9");
+        let pane = s.config().panes[0].clone();
+        assert_eq!(pane.flutter_vm_uri.as_deref(), Some("http://127.0.0.1:9/a=/"));
+        assert_eq!(pane.device_id.as_deref(), Some("emulator-5554"));
+
+        // After start: a new URI (a restarted `flutter run`) restarts the panes.
+        let mut events = s.subscribe();
+        assert!(s.attach_flutter_vm("app", "ws://127.0.0.1:9/b=/ws").await.unwrap());
+        assert!(matches!(events.recv().await.unwrap(), SessionEvent::Reconfiguring));
+        assert_eq!(s.config().panes[0].flutter_vm_uri.as_deref(), Some("ws://127.0.0.1:9/b=/ws"));
         s.shutdown().await;
     }
 }

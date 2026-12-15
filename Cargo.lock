@@ -1930,6 +1930,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "image",
+ "libc",
  "regex",
  "reqwest",
  "serde",

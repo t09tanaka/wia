@@ -12,9 +12,10 @@ use crate::config::WiaConfig;
 use crate::diff::{DiffOptions, StructureOptions};
 use crate::drivers::web::ChromeHost;
 use crate::drivers::{android, Discovery};
+use crate::launcher::{LaunchOptions, Launcher};
 use crate::logs::{format_entry, LogFilter};
 use crate::mcp::McpServer;
-use crate::model::{Action, LogLevel, LogSource, Scenario};
+use crate::model::{Action, LogLevel, LogSource, PaneKind, Scenario};
 use crate::orchestrator::{Orchestrator, PaneOutcome};
 use crate::session::Session;
 
@@ -145,7 +146,7 @@ pub enum Command {
         /// Regex on the message.
         #[arg(long)]
         grep: Option<String>,
-        /// Only these sources (console, network, simctl, logcat, flutter).
+        /// Only these sources (console, network, simctl, logcat, flutter, proc).
         #[arg(long, value_delimiter = ',', value_parser = parse_source)]
         source: Vec<LogSource>,
         /// Print the buffered entries newer than N seconds at the end instead of streaming.
@@ -166,6 +167,34 @@ pub enum Command {
     },
     /// MCP server for agents on stdin / stdout (logs go to stderr).
     Mcp,
+    /// Start everything: boot devices, run each pane's `start_cmd`, attach to the
+    /// Flutter VM service it prints, then serve the dashboard (or MCP). Ctrl-C stops it all.
+    #[command(alias = "dev")]
+    Up(UpArgs),
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct UpArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// 0 picks a free port.
+    #[arg(long, default_value_t = 7777)]
+    pub port: u16,
+    /// Serve MCP on stdin / stdout instead of the dashboard (output goes to stderr; EOF stops everything).
+    #[arg(long, conflicts_with = "no_serve")]
+    pub mcp: bool,
+    /// Neither dashboard nor MCP: start the commands, stream their output, wait for Ctrl-C.
+    #[arg(long)]
+    pub no_serve: bool,
+    /// Do not boot simulators / emulators that are not running.
+    #[arg(long)]
+    pub no_boot: bool,
+    /// Show the Android emulator window when booting one (default: headless).
+    #[arg(long)]
+    pub window: bool,
+    /// Seconds to wait for every `start_cmd` to be ready before carrying on.
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    pub ready_timeout: u64,
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -220,6 +249,34 @@ impl Cli {
         cfg.retain_panes(&self.panes)?;
         Ok(cfg)
     }
+
+    /// The config file in use: `--config`, else `./wia.toml` if present. None for presets.
+    pub fn config_path(&self) -> Option<PathBuf> {
+        if self.preset.is_some() {
+            return None;
+        }
+        self.config.clone().or_else(|| {
+            let p = std::path::Path::new(crate::config::DEFAULT_CONFIG_FILE);
+            p.exists().then(|| p.to_path_buf())
+        })
+    }
+
+    /// Directory a pane's `cwd` is relative to: the config file's, else the current one.
+    pub fn config_base_dir(&self) -> Result<PathBuf> {
+        let cwd = std::env::current_dir().context("current directory")?;
+        Ok(match self.config_path().as_deref().and_then(std::path::Path::parent) {
+            Some(dir) if !dir.as_os_str().is_empty() => cwd.join(dir),
+            _ => cwd,
+        })
+    }
+
+    fn session_label(&self) -> String {
+        match (&self.preset, self.config_path()) {
+            (Some(p), _) => p.clone(),
+            (None, Some(_)) => "config".to_string(),
+            (None, None) => "default".to_string(),
+        }
+    }
 }
 
 fn print_json<T: Serialize>(v: &T) -> Result<()> {
@@ -262,6 +319,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         }
         Command::Serve { host, port } => return serve(&cli, host, *port).await,
         Command::Mcp => return mcp(&cli).await,
+        Command::Up(args) => return up(&cli, args).await,
         _ => {}
     }
 
@@ -554,7 +612,12 @@ async fn run_with(cli: &Cli, orch: &Orchestrator) -> Result<i32> {
             }
             Ok(code(report.passed))
         }
-        Command::Devices | Command::Emulator { .. } | Command::Chrome { .. } | Command::Serve { .. } | Command::Mcp => {
+        Command::Devices
+        | Command::Emulator { .. }
+        | Command::Chrome { .. }
+        | Command::Serve { .. }
+        | Command::Mcp
+        | Command::Up(_) => {
             unreachable!("handled before the panes start")
         }
     }
@@ -587,13 +650,7 @@ fn start_session(cli: &Cli) -> Result<Arc<Session>> {
     if cfg.panes.is_empty() {
         bail!("no panes selected");
     }
-    let label = match (&cli.preset, &cli.config) {
-        (Some(p), _) => p.clone(),
-        (None, Some(_)) => "config".to_string(),
-        (None, None) if std::path::Path::new(crate::config::DEFAULT_CONFIG_FILE).exists() => "config".to_string(),
-        (None, None) => "default".to_string(),
-    };
-    let session = Session::new(cfg, &label);
+    let session = Session::new(cfg, &cli.session_label());
     let warm = session.clone();
     tokio::spawn(async move {
         match warm.warm_up().await {
@@ -630,6 +687,144 @@ async fn mcp(cli: &Cli) -> Result<i32> {
         _ = stop_signal() => session.shutdown().await,
     }
     Ok(0)
+}
+
+/// Like [`stop_signal`], but the handlers are installed when this is called,
+/// not on first poll: `wia up` must never die of a signal with children left
+/// behind (they run in their own process groups, so the terminal's Ctrl-C does
+/// not reach them). SIGHUP (terminal closed) counts too.
+fn stop_signal_now() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let int = signal(SignalKind::interrupt()).ok();
+        let term = signal(SignalKind::terminate()).ok();
+        let hup = signal(SignalKind::hangup()).ok();
+        async move {
+            async fn recv(s: Option<tokio::signal::unix::Signal>) {
+                match s {
+                    Some(mut s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            tokio::select! {
+                _ = recv(int) => {}
+                _ = recv(term) => {}
+                _ = recv(hup) => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    stop_signal()
+}
+
+/// `wia up`: see [`Command::Up`].
+async fn up(cli: &Cli, args: &UpArgs) -> Result<i32> {
+    let stop = stop_signal_now();
+    let cfg = cli.load_config()?;
+    if cfg.panes.is_empty() {
+        bail!("no panes selected");
+    }
+    let base_dir = cli.config_base_dir()?;
+    // Bind first so a busy port fails before anything starts.
+    let listener =
+        if args.mcp || args.no_serve { None } else { Some(crate::server::bind(&args.host, args.port).await?) };
+
+    let session = Session::new(cfg.clone(), &cli.session_label());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    session.set_start_gate(gate_rx);
+    let web: Vec<String> =
+        cfg.panes.iter().filter(|p| p.kind == PaneKind::Web && p.url_base.is_some()).map(|p| p.id.clone()).collect();
+    if !web.is_empty() {
+        session.set_initial_navigation("/", web);
+    }
+    let launcher = Arc::new(Launcher::new(
+        session.logs().clone(),
+        LaunchOptions {
+            base_dir,
+            ready_timeout: Duration::from_secs(args.ready_timeout),
+            boot: !args.no_boot,
+            window: args.window,
+            echo: true,
+        },
+    ));
+
+    // VM Service URIs printed by `flutter run` (also after a restart) re-attach the pane.
+    let forward = {
+        let mut found = launcher.subscribe_vm_uris();
+        let session = session.clone();
+        tokio::spawn(async move {
+            loop {
+                match found.recv().await {
+                    Ok(f) => {
+                        if let Err(e) = session.attach_flutter_vm(&f.pane_id, &f.uri).await {
+                            tracing::warn!(pane = %f.pane_id, "attaching to {}: {e:#}", f.uri);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    };
+
+    // Devices → start_cmds → ready, then let the panes start. Requests that need
+    // the panes wait for this; the MCP handshake and the dashboard page do not.
+    let warm = !args.no_serve;
+    let pipeline = {
+        let launcher = launcher.clone();
+        let session = session.clone();
+        let mut cfg = cfg;
+        tokio::spawn(async move {
+            launcher.ensure_devices(&mut cfg).await;
+            for p in &cfg.panes {
+                if let Some(d) = &p.device_id {
+                    let _ = session.set_device_id(&p.id, d).await;
+                }
+            }
+            if let Err(e) = launcher.spawn_all(&cfg) {
+                tracing::warn!("start_cmd: {e:#}");
+            }
+            let outcomes = launcher.wait_ready().await;
+            let ready = outcomes.iter().filter(|o| o.ready).count();
+            for o in outcomes.iter().filter(|o| o.ready) {
+                eprintln!("wia up: {} ready in {} ms", o.pane_id, o.elapsed_ms);
+            }
+            eprintln!("wia up: {ready}/{} start_cmd(s) ready", outcomes.len());
+            let _ = gate_tx.send(true);
+            if warm {
+                if let Err(e) = session.warm_up().await {
+                    tracing::error!("starting panes: {e:#}");
+                }
+            }
+        })
+    };
+
+    let result: Result<()> = if args.mcp {
+        // stdout belongs to JSON-RPC: start_cmd output is echoed to stderr only.
+        let server = Arc::new(McpServer::new(session.clone()));
+        tokio::select! {
+            r = crate::mcp::serve(server, tokio::io::stdin(), tokio::io::stdout()) => r,
+            _ = stop => Ok(()),
+        }
+    } else if let Some((listener, addr)) = listener {
+        if !addr.ip().is_loopback() {
+            eprintln!("warn: the dashboard has no authentication and is reachable on {addr}");
+        }
+        println!("wia dashboard: http://{addr}/");
+        crate::server::serve(session.clone(), listener, stop).await
+    } else {
+        stop.await;
+        Ok(())
+    };
+
+    pipeline.abort();
+    forward.abort();
+    session.shutdown().await;
+    launcher.shutdown().await;
+    result.map(|()| 0)
 }
 
 fn print_log(json: bool, e: &crate::model::LogEntry) -> Result<()> {
@@ -708,6 +903,31 @@ mod tests {
         assert!(Cli::try_parse_from(["wia", "scroll", "--dy", "-300"]).is_ok());
         let c = Cli::try_parse_from(["wia", "emulator", "start", "Pixel_9", "--headless"]).unwrap();
         assert!(matches!(c.command, Command::Emulator { command: EmulatorCommand::Start { headless: true, .. } }));
+    }
+
+    #[test]
+    fn parses_up_and_its_dev_alias() {
+        let c = Cli::try_parse_from(["wia", "up"]).unwrap();
+        let Command::Up(a) = c.command else { panic!("not up") };
+        assert_eq!((a.host.as_str(), a.port, a.ready_timeout), ("127.0.0.1", 7777, 60));
+        assert!(!a.mcp && !a.no_serve && !a.no_boot && !a.window);
+        let c = Cli::try_parse_from(["wia", "-c", "x/wia.toml", "dev", "--mcp", "--no-boot", "--ready-timeout", "5"])
+            .unwrap();
+        let Command::Up(a) = c.command else { panic!("dev is up") };
+        assert!(a.mcp && a.no_boot && a.ready_timeout == 5);
+        assert!(Cli::try_parse_from(["wia", "up", "--mcp", "--no-serve"]).is_err());
+        assert!(Cli::try_parse_from(["wia", "up", "--window", "--port", "0"]).is_ok());
+    }
+
+    #[test]
+    fn config_base_dir_follows_the_config_file() {
+        let cwd = std::env::current_dir().unwrap();
+        let c = Cli::try_parse_from(["wia", "-c", "sub/dir/wia.toml", "up"]).unwrap();
+        assert_eq!(c.config_base_dir().unwrap(), cwd.join("sub/dir"));
+        let c = Cli::try_parse_from(["wia", "-c", "/abs/wia.toml", "up"]).unwrap();
+        assert_eq!(c.config_base_dir().unwrap(), PathBuf::from("/abs"));
+        let c = Cli::try_parse_from(["wia", "--preset", "fast", "up"]).unwrap();
+        assert_eq!(c.config_base_dir().unwrap(), cwd);
     }
 
     #[test]

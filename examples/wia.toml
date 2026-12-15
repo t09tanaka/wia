@@ -16,6 +16,12 @@ crop_top_pct = 0.0
 crop_bottom_pct = 0.0
 normalize_size = true
 
+# `wia up` (alias `wia dev`) can start everything for you. Each pane takes an
+# optional start_cmd, run through `sh -c` in `cwd` (relative to this file);
+# `{device_id}` becomes the pane's simulator UDID / Android serial. The Dart VM
+# Service URI `flutter run` prints is picked up and attached automatically.
+# Panes without start_cmd attach to what is already running.
+
 [[panes]]
 id = "web"
 label = "Web"
@@ -23,6 +29,10 @@ kind = "web"
 url_base = "http://localhost:3000"
 no_render = false
 viewport = { width = 1280, height = 800, device_scale_factor = 1.0, mobile = false }
+# start_cmd = "npm run dev"        # `wia up` waits until url_base answers
+# cwd = "frontend"
+# ready_url = "http://localhost:3000/health"   # wait on this instead
+# ready_regex = "ready in \\d+ ms"             # or on a line of output
 
 [[panes]]
 id = "ios"
@@ -32,6 +42,8 @@ url_base = "http://localhost:3000"
 # device_id = "<simulator UDID or name>"  # default: first booted simulator
 # app_id = "com.example.app"              # relaunched by `wia reload`
 # flutter_vm_uri = "http://127.0.0.1:50300/xxxx=/"
+# start_cmd = "flutter run -d {device_id}"  # booted simulator; ready once the VM Service URI appears
+# cwd = "app"
 
 [[panes]]
 id = "android"
@@ -41,3 +53,7 @@ kind = "android_emu"
 url_base = "http://10.0.2.2:3000"
 # device_id = "emulator-5554"
 # app_id = "com.example.app"
+# start_cmd = "flutter run -d {device_id}"
+# cwd = "app"
+# avd = "Pixel_9"         # `wia up` boots it when no device is connected (default: first AVD)
+# headless = true         # `wia up --window` shows the emulator window

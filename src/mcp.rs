@@ -195,7 +195,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_logs",
-            "description": "Buffered console / network / simulator / logcat / Flutter log lines, oldest first.",
+            "description": "Buffered console / network / simulator / logcat / Flutter / start_cmd (proc) log lines, oldest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

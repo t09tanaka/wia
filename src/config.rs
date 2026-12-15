@@ -122,6 +122,43 @@ pub struct PaneConfig {
     /// Bundle id / package name, used to relaunch the app on `reload`.
     #[serde(default)]
     pub app_id: Option<String>,
+    /// Command `wia up` runs for this pane through `sh -c` (`{device_id}` is expanded).
+    /// Omit it to attach to something that is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_cmd: Option<String>,
+    /// Working directory of `start_cmd`, relative to the config file's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// URL polled until it answers before `start_cmd` counts as ready.
+    /// Web panes with a `start_cmd` default to their `url_base`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_url: Option<String>,
+    /// Regular expression on `start_cmd` output that marks it ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_regex: Option<String>,
+    /// AVD `wia up` boots when no Android device is connected (default: the first AVD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avd: Option<String>,
+    /// Boot that AVD without a window (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless: Option<bool>,
+}
+
+/// Placeholder in `start_cmd` replaced by the pane's iOS UDID / Android serial.
+pub const DEVICE_ID_PLACEHOLDER: &str = "{device_id}";
+
+/// Expand `{device_id}` in a `start_cmd`. Ids with shell metacharacters (a
+/// simulator name such as `iPhone 16`) are single-quoted.
+pub fn expand_start_cmd(cmd: &str, device_id: Option<&str>) -> Result<String> {
+    if !cmd.contains(DEVICE_ID_PLACEHOLDER) {
+        return Ok(cmd.to_string());
+    }
+    let Some(id) = device_id.filter(|d| !d.trim().is_empty()) else {
+        bail!("start_cmd uses {DEVICE_ID_PLACEHOLDER} but the pane has no device (boot one or set device_id)");
+    };
+    let safe = id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@'));
+    let value = if safe { id.to_string() } else { format!("'{}'", id.replace('\'', r"'\''")) };
+    Ok(cmd.replace(DEVICE_ID_PLACEHOLDER, &value))
 }
 
 impl PaneConfig {
@@ -136,7 +173,37 @@ impl PaneConfig {
             device_id: None,
             flutter_vm_uri: None,
             app_id: None,
+            start_cmd: None,
+            cwd: None,
+            ready_url: None,
+            ready_regex: None,
+            avd: None,
+            headless: None,
         }
+    }
+
+    /// Where `start_cmd` runs: `cwd` (relative to `base_dir`), else `base_dir`.
+    pub fn resolve_cwd(&self, base_dir: &Path) -> PathBuf {
+        match &self.cwd {
+            Some(c) if c.is_absolute() => c.clone(),
+            Some(c) => base_dir.join(c),
+            None => base_dir.to_path_buf(),
+        }
+    }
+
+    /// The URL `wia up` waits for: `ready_url`, else the `url_base` of a web
+    /// pane that has a `start_cmd`.
+    pub fn effective_ready_url(&self) -> Option<String> {
+        if let Some(u) = &self.ready_url {
+            return Some(u.clone());
+        }
+        if self.kind == PaneKind::Web && self.start_cmd.is_some() {
+            let base = self.url_base.as_deref()?;
+            if base.starts_with("http://") || base.starts_with("https://") {
+                return Some(base.to_string());
+            }
+        }
+        None
     }
 
     pub fn display_label(&self) -> &str {
@@ -318,8 +385,11 @@ impl WiaConfig {
             if !seen.insert(p.id.as_str()) {
                 bail!("duplicate pane id `{}`", p.id);
             }
-            if p.kind == PaneKind::FlutterVm && p.flutter_vm_uri.is_none() {
-                bail!("pane `{}` is flutter_vm but has no flutter_vm_uri", p.id);
+            if p.kind == PaneKind::FlutterVm && p.flutter_vm_uri.is_none() && p.start_cmd.is_none() {
+                bail!("pane `{}` is flutter_vm but has neither flutter_vm_uri nor start_cmd", p.id);
+            }
+            if let Some(re) = &p.ready_regex {
+                regex::Regex::new(re).with_context(|| format!("pane `{}`: invalid ready_regex", p.id))?;
             }
         }
         if self.log_buffer == 0 {
@@ -465,6 +535,74 @@ device_id = "emulator-5554"
         let s = crate::model::Scenario::from_str_with_ext(include_str!("../examples/scenario.toml"), "toml").unwrap();
         assert_eq!(s.name, "login-screen");
         assert!(!s.steps.is_empty());
+    }
+
+    #[test]
+    fn up_fields_are_optional_and_parsed() {
+        let cfg = WiaConfig::parse(
+            r#"
+[[panes]]
+id = "web"
+kind = "web"
+url_base = "http://localhost:3000"
+start_cmd = "npm run dev"
+cwd = "frontend"
+[[panes]]
+id = "android"
+kind = "android_emu"
+start_cmd = "flutter run -d {device_id}"
+ready_regex = "Syncing files"
+avd = "Pixel_9"
+headless = false
+[[panes]]
+id = "vm"
+kind = "flutter_vm"
+start_cmd = "flutter run -d macos"
+"#,
+        )
+        .unwrap();
+        let web = cfg.pane("web").unwrap();
+        assert_eq!(web.start_cmd.as_deref(), Some("npm run dev"));
+        assert_eq!(web.resolve_cwd(Path::new("/proj")), PathBuf::from("/proj/frontend"));
+        assert_eq!(web.effective_ready_url().as_deref(), Some("http://localhost:3000"));
+        let android = cfg.pane("android").unwrap();
+        assert_eq!((android.avd.as_deref(), android.headless), (Some("Pixel_9"), Some(false)));
+        assert_eq!(android.effective_ready_url(), None);
+        assert_eq!(android.resolve_cwd(Path::new("/proj")), PathBuf::from("/proj"));
+
+        // Untouched configs keep every new field empty.
+        let plain = WiaConfig::default();
+        assert!(plain.panes.iter().all(|p| p.start_cmd.is_none() && p.cwd.is_none() && p.ready_url.is_none()));
+        // Without start_cmd a web pane is never waited on.
+        assert_eq!(plain.panes[0].effective_ready_url(), None);
+        let mut abs = PaneConfig::new("x", PaneKind::Web);
+        abs.cwd = Some(PathBuf::from("/elsewhere"));
+        assert_eq!(abs.resolve_cwd(Path::new("/proj")), PathBuf::from("/elsewhere"));
+        abs.start_cmd = Some("true".into());
+        abs.url_base = Some("file:///x".into());
+        assert_eq!(abs.effective_ready_url(), None, "only http(s) bases are polled");
+        abs.ready_url = Some("http://127.0.0.1:1/health".into());
+        assert_eq!(abs.effective_ready_url().as_deref(), Some("http://127.0.0.1:1/health"));
+
+        assert!(WiaConfig::parse("[[panes]]\nid='w'\nkind='web'\nready_regex='('\n").is_err());
+    }
+
+    #[test]
+    fn start_cmd_expansion() {
+        assert_eq!(expand_start_cmd("npm run dev", None).unwrap(), "npm run dev");
+        assert_eq!(
+            expand_start_cmd("flutter run -d {device_id}", Some("emulator-5554")).unwrap(),
+            "flutter run -d emulator-5554"
+        );
+        let udid = "0D5C6F2A-1B2C-4D3E-8F90-123456789ABC";
+        assert_eq!(
+            expand_start_cmd("flutter run -d {device_id} && echo {device_id}", Some(udid)).unwrap(),
+            format!("flutter run -d {udid} && echo {udid}")
+        );
+        assert_eq!(expand_start_cmd("x -d {device_id}", Some("iPhone 16")).unwrap(), "x -d 'iPhone 16'");
+        assert_eq!(expand_start_cmd("x {device_id}", Some("a'b")).unwrap(), r"x 'a'\''b'");
+        assert!(expand_start_cmd("flutter run -d {device_id}", None).is_err());
+        assert!(expand_start_cmd("flutter run -d {device_id}", Some(" ")).is_err());
     }
 
     #[test]
