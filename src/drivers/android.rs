@@ -384,9 +384,20 @@ pub fn start_emulator(avd: &str, headless: bool) -> Result<(u32, PathBuf)> {
 
 /// Wait until some emulator reports `sys.boot_completed=1`. Returns its serial.
 pub async fn wait_for_boot(adb: &Path, timeout: Duration) -> Result<String> {
+    wait_for_boot_excluding(adb, &[], timeout).await
+}
+
+/// Like [`wait_for_boot`], ignoring emulators in `exclude` (those that were
+/// already running before we started a new one).
+pub async fn wait_for_boot_excluding(adb: &Path, exclude: &[String], timeout: Duration) -> Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        for d in list_devices(adb).await.unwrap_or_default().into_iter().filter(|d| d.is_emulator() && d.is_ready()) {
+        for d in list_devices(adb)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.is_emulator() && d.is_ready() && !exclude.contains(&d.serial))
+        {
             let booted =
                 run_text(adb, ["-s", &d.serial, "shell", "getprop", "sys.boot_completed"], Duration::from_secs(5))
                     .await

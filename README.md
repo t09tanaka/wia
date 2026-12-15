@@ -10,11 +10,13 @@ turns off animations, and reads pages through a light UI tree instead of
 screenshots, so a full observe–act loop takes a few milliseconds to a few
 hundred.
 
-Three ways in:
+Four ways in:
 
 - **CLI**: one command per step (`wia open`, `wia tap`, `wia diff`, …).
 - **`wia serve`**: a local three-pane dashboard in the browser.
 - **`wia mcp`**: an MCP server so an AI agent can drive every pane itself.
+- **`wia up`**: start your dev servers, simulators and `flutter run` too, then
+  the dashboard (or MCP). One command up, Ctrl-C down.
 
 ## Install
 
@@ -29,7 +31,7 @@ Requirements per pane kind:
 | `web` | Chrome or Chromium (`WIA_CHROME_BIN`, `chrome.bin`, or auto-detected) |
 | `ios_sim` | Xcode command line tools (`xcrun simctl`); [idb](https://fbidb.io) for taps, typing and UI trees |
 | `android_emu` | Android platform-tools (`adb` on `PATH`, `~/Library/Android/sdk`, or `$ANDROID_HOME`) |
-| `flutter_vm` | A running `flutter run` (its VM Service URI) |
+| `flutter_vm` | A running `flutter run` (its VM Service URI), or a `start_cmd` that runs one under `wia up` |
 
 Panes whose target is missing are reported as unavailable; the rest keep working.
 
@@ -113,6 +115,62 @@ The JSON API behind it is usable on its own:
 | POST | `/api/diff` | `{"left":"web","right":"ios","crop_top_pct":5,"tolerance":12}` (pixel + structure) |
 | GET / DELETE | `/api/logs` | `?pane_ids=a,b&levels=error,warn&query=regex&since_secs=60&limit=200` |
 | GET | `/ws` | WebSocket: `log`, `state`, `action`, `capture`, `logs_cleared` events |
+
+## Everything at once: `wia up`
+
+Give panes a `start_cmd` and `wia up` (alias `wia dev`) runs the whole setup:
+
+1. boots the simulator / emulator of each `ios_sim` / `android_emu` pane that
+   is not running (`device_id`, else the first iPhone / the pane's `avd`, else
+   the first AVD; the emulator boots headless unless `--window`),
+2. runs every `start_cmd` through `sh -c` in parallel, in its own process
+   group, with `{device_id}` replaced by the pane's UDID / serial,
+3. streams their output into the pane logs (source `proc`, or `flutter`),
+4. finds the Dart VM Service URI that `flutter run` prints and attaches the
+   pane to it (hot reload, semantics trees and Flutter logs work at once; a new
+   URI after a restart re-attaches),
+5. waits until each command is ready, then serves the dashboard with the web
+   panes already on their `url_base`.
+
+```toml
+[[panes]]
+id = "web"
+kind = "web"
+url_base = "http://localhost:3000"
+start_cmd = "npm run dev"          # ready once url_base answers
+cwd = "frontend"                   # relative to wia.toml
+
+[[panes]]
+id = "android"
+kind = "android_emu"
+url_base = "http://10.0.2.2:3000"
+start_cmd = "flutter run -d {device_id}"   # ready once the VM Service URI appears
+cwd = "app"
+# avd = "Pixel_9"                  # booted when no device is connected
+```
+
+A pane is ready when its `ready_regex` matches a line of output, when its
+`ready_url` (default for web panes: `url_base`) answers, or, for device panes,
+when the VM Service URI shows up. Panes without `start_cmd` attach to whatever
+is already running. A pane that is not ready after `--ready-timeout` seconds
+(default 60) is logged as a warning and the rest carry on.
+
+```sh
+wia up                       # dashboard on http://127.0.0.1:7777/
+wia up --mcp                 # MCP on stdio instead; command output goes to stderr
+wia up --no-serve            # just start everything and stream the output
+wia up --no-boot --port 0    # do not boot devices; any free port
+```
+
+Ctrl-C, SIGTERM, a closed terminal or (with `--mcp`) EOF on stdin stops the
+panes and every process `wia up` started: each process group gets SIGTERM,
+then SIGKILL if it is still there a few seconds later. Simulators it booted
+stay booted; emulators it started are stopped. `start_cmd` is only ever read
+from the config file `wia up` started with, never from `configure_panes`.
+
+With `--mcp`, register it like `wia mcp` (`"args": ["-c", "/path/to/wia.toml", "up", "--mcp"]`).
+`initialize` answers at once; tool calls that need the panes wait until the
+commands are ready.
 
 ## Agents: `wia mcp`
 
@@ -214,6 +272,12 @@ url_base = "http://10.0.2.2:3000"   # full URLs on the first pane's base are re-
 device_id = "emulator-5554"         # default: first ready device
 app_id = "com.example.app"          # `wia reload` relaunches it
 flutter_vm_uri = "http://127.0.0.1:50300/xxxx=/"
+# For `wia up`, all optional:
+start_cmd = "flutter run -d {device_id}"
+cwd = "app"                         # relative to this file (default: its directory)
+ready_regex = "Syncing files"       # or ready_url = "http://…"
+avd = "Pixel_9"                     # booted when no device is connected
+headless = true                     # boot the AVD without a window (default)
 ```
 
 ## Diffs

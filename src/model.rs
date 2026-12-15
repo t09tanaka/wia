@@ -142,6 +142,8 @@ pub enum LogSource {
     Simctl,
     Logcat,
     Flutter,
+    /// Output of a `start_cmd` launched by `wia up`.
+    Proc,
 }
 
 impl std::fmt::Display for LogSource {
@@ -152,6 +154,7 @@ impl std::fmt::Display for LogSource {
             LogSource::Simctl => "simctl",
             LogSource::Logcat => "logcat",
             LogSource::Flutter => "flutter",
+            LogSource::Proc => "proc",
         })
     }
 }
